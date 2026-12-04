@@ -1,0 +1,61 @@
+name: Publish verified QUINTA installer
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_url:
+        description: Temporary signed URL of the verified installer-only artifact
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: quinta-installer-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - name: Validate installer payload and publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GITHUB_REPOSITORY -ne 'Alexien900/QUINTA-Updates') { throw 'Unexpected distribution repository' }
+          $event=Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          $url=$event.inputs.artifact_url
+          Write-Output ('::add-mask::'+$url)
+          $uri=[Uri]$url
+          if ($uri.Scheme -ne 'https' -or $uri.Host -notmatch '\.blob\.core\.windows\.net$') { throw 'Expected a GitHub Actions signed artifact URL' }
+          $archive=Join-Path $env:RUNNER_TEMP 'quinta-installer.zip'
+          Invoke-WebRequest -Uri $uri -OutFile $archive
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            if ($zip.Entries.Count -ne 2) { throw 'Installer-only payload must contain exactly two files' }
+            foreach($entry in $zip.Entries) {
+              if ($entry.FullName -notmatch '^(quinta-update\.json|QUINTA-Setup-\d+\.\d+\.\d+\.\d+-Windows-x64\.exe)$' -or $entry.Length -gt 524288000) { throw 'Unexpected artifact entry' }
+            }
+          } finally { $zip.Dispose() }
+          $payload=Join-Path $env:RUNNER_TEMP 'quinta-installer'
+          Expand-Archive $archive $payload
+          $manifest=Join-Path $payload 'quinta-update.json'
+          $data=Get-Content $manifest -Raw | ConvertFrom-Json
+          if ($data.version -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $data.sha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid installer manifest' }
+          $tag='v'+$data.version
+          $name='QUINTA-Setup-'+$data.version+'-Windows-x64.exe'
+          $installer=Join-Path $payload $name
+          $expected='https://github.com/Alexien900/QUINTA-Updates/releases/download/'+$tag+'/'+$name
+          if ($data.url -ne $expected -or (Get-FileHash $installer -Algorithm SHA256).Hash -ne $data.sha256) { throw 'Installer hash or release URL mismatch' }
+          $existing=gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if (!(($existing | ConvertFrom-Json).isDraft)) { throw 'Published releases are immutable' }
+          } else {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --title ('QUINTA Suite '+$data.version) --notes 'Installatore Windows x64 di Launcher, Deliverer e Planner. Include cue Web e aggiornamenti. Richiede PowerPoint per le PPT e WebView2 Runtime.' --draft
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+          }
+          gh release upload $tag $installer $manifest --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Installer upload failed' }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          Write-Output ('Published QUINTA '+$data.version)
